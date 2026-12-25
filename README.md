@@ -28,4 +28,4 @@ The demo starts automatically. When you embed the library on your own page, it r
 
 ## Run locally
 
-Open [index.html](./index.html) with `snowfall.js` in the same folder. No build step is required.
+Open [index.html](./index.html) directly. The page embeds the same code as [snowfall.js](./snowfall.js), so it runs offline without a second script request. When JavaScript is disabled, the page shows a CSS snowfall preview. The interactive version needs JavaScript.
