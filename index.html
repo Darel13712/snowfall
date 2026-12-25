@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Snowfall</title>
+  <script>
+    const colorScheme = matchMedia('(prefers-color-scheme: dark)');
+    let dark = colorScheme.matches;
+    try {
+      const saved = localStorage.getItem('snowfall.dark');
+      if (saved === '0' || saved === '1') dark = saved === '1';
+    } catch {}
+    document.documentElement.toggleAttribute('data-dark', dark);
+  </script>
+  <style>
+    * { box-sizing: border-box }
+    :root {
+      color-scheme: light;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+      color: #202124;
+      background: white;
+      -webkit-font-smoothing: antialiased;
+    }
+    body { margin: 0; touch-action: pan-y pinch-zoom }
+    main {
+      min-height: 65vh;
+      min-height: 65svh;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      padding: 48px 22px 24px;
+    }
+    h1 { margin: 16px 0 12px; font-size: clamp(42px, 6vw, 58px); letter-spacing: -.045em; line-height: 1.07; font-weight: 680 }
+    p { margin: 0; color: #63676f; font-size: 17px; line-height: 1.5; letter-spacing: -.012em; text-wrap: balance }
+    .touch { display: none }
+    .mark { width: 82px; height: 67px }
+    svg { display: block; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round }
+    :focus-visible { outline: 3px solid #477fd2; outline-offset: 4px }
+    .controls {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+      width: min(450px, 100%);
+      margin-top: clamp(24px, 5vh, 52px);
+    }
+    .slider {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      width: 100%;
+      color: #4a4b50;
+      font-size: 15px;
+      font-weight: 500;
+      letter-spacing: -.012em;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .slider label { width: 122px; white-space: nowrap; display: flex; align-items: center; gap: 7px; cursor: pointer }
+    .slider svg { color: #287ee6; width: 20px; height: 20px }
+    .slider output { width: 56px; text-align: right; font-size: 14px; color: #606670; font-variant-numeric: tabular-nums }
+    :is(#whirl,#amount,#speed) {
+      --level: 15%;
+      --blue: #287ee6;
+      margin: 0;
+      height: 44px;
+      min-width: 0;
+      flex: 1;
+      cursor: pointer;
+      touch-action: none;
+      appearance: none;
+      -webkit-appearance: none;
+      background: transparent;
+      --rail: linear-gradient(to right, var(--blue) var(--level), #dfe4ec var(--level));
+    }
+    :is(#whirl,#amount,#speed)::-webkit-slider-runnable-track { height: 5px; background: var(--rail); border-radius: 6px }
+    :is(#whirl,#amount,#speed)::-moz-range-track { height: 5px; background: var(--rail); border-radius: 6px }
+    :is(#whirl,#amount,#speed)::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      margin-top: -6.5px;
+      width: 18px;
+      height: 18px;
+      border: 2px solid var(--blue);
+      border-radius: 50%;
+      background: white;
+      box-shadow: 0 1px 4px #16365f2e;
+    }
+    :is(#whirl,#amount,#speed)::-moz-range-thumb {
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--blue);
+      border-radius: 50%;
+      background: white;
+      box-shadow: 0 1px 4px #16365f2e;
+    }
+    :is(#whirl,#amount,#speed):hover, :is(#whirl,#amount,#speed):active { --blue: #1264c2 }
+    @media (forced-colors: active) { :is(#whirl,#amount,#speed) { --blue: Highlight; forced-color-adjust: none } }
+    .theme {
+      position: absolute;
+      right: clamp(16px, 3.2vw, 46px);
+      top: max(10px, 3vh, env(safe-area-inset-top));
+      font-size: 14px;
+      color: #555d69;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      height: 44px;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .theme svg { width: 17px; height: 17px }
+    .theme input {
+      appearance: none;
+      -webkit-appearance: none;
+      margin: 0;
+      width: 36px;
+      height: 21px;
+      padding: 3px;
+      border-radius: 20px;
+      background: #939ba8;
+      cursor: pointer;
+    }
+    .theme input::before {
+      content: '';
+      display: block;
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      background: white;
+      box-shadow: 0 1px 3px #0002;
+    }
+    .theme input:checked { background: #388bf0 }
+    .theme input:checked::before { transform: translateX(15px) }
+    [data-dark] .theme { color: #bcc2ce }
+    @media (max-width: 570px), (max-height: 540px) {
+      .theme { top: max(2px, env(safe-area-inset-top)); right: 12px; font-size: 13px }
+    }
+    @media (max-width: 360px), (max-height: 440px) {
+      main { padding-top: 48px }
+    }
+    footer { position: absolute; left: 50%; transform: translateX(-50%); z-index: 1; white-space: nowrap }
+    #download {
+      display: inline-flex; gap: .55em; align-items: center; color: #606670;
+      padding: 0 12px; height: 44px; font-size: 14px; font-weight: 500;
+      text-decoration: none; user-select: none; -webkit-user-select: none;
+    }
+    #download svg { width: 17px; height: 17px }
+    #download:hover { color: #1762bb }
+    [data-dark] #download { color: #bcc2ce }
+    [data-dark] #download:hover { color: #83b9ff }
+    @media (max-width: 425px) { #download { font-size: 13px } }
+    .field {
+      position: relative;
+      height: 100vh;
+      height: 100svh;
+      min-height: 400px;
+      width: min(100%, 1160px);
+      margin: 0 auto;
+    }
+    .ledge { position: absolute; height: 13px; border-radius: 8px; background: #edf0f5 }
+    .ledge:nth-child(1) { width: 29%; left: 7%; top: 14% }
+    .ledge:nth-child(2) { width: 35%; right: 6%; top: 30% }
+    .ledge:nth-child(3) { width: 39%; left: 14%; top: 47% }
+    .ledge:nth-child(4) { width: 26%; right: 10%; top: 62% }
+    .ledge:nth-child(5) { width: 54%; left: 19%; top: 79% }
+    :root[data-dark] { color-scheme: dark; background: #191a1d; color: #f3f5f9 }
+    [data-dark] p, [data-dark] .slider, [data-dark] .slider output { color: #bcc2ce }
+    [data-dark] .ledge { background: #383c45 }
+    [data-dark] :is(#whirl,#amount,#speed) {
+      --blue: #70acff;
+      --rail: linear-gradient(to right, var(--blue) var(--level), #444957 var(--level));
+    }
+    [data-dark] .slider svg { color: #70acff }
+    @media (max-width: 570px) {
+      main { padding: 34px 16px 16px }
+      .controls { max-width: 374px }
+      .slider { gap: 8px }
+      .slider label { width: 106px; font-size: 13px; gap: 4px }
+      .slider svg { width: 17px; height: 17px }
+      .slider output { font-size: 13px; width: 48px }
+      p { font-size: 16px; max-width: 320px }
+    }
+    @media (pointer: coarse) {
+      main, .field { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none }
+      .mouse { display: none }
+      .touch { display: inline }
+    }
+    @media (max-height: 540px) {
+      main { padding: 22px 16px 12px }
+      .controls { margin-top: 16px }
+      .mark { height: 44px }
+      h1 { font-size: 40px; margin: 6px 0 8px }
+    }
+  </style>
+</head>
+<body>
+  <label class="theme" data-snow-ignore>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.9 14.4A9.3 9.3 0 0 1 9.6 3.1a9.25 9.25 0 1 0 11.3 11.3Z"/></svg>
+    Dark mode
+    <input type="checkbox" id="theme" role="switch" autocomplete="off">
+  </label>
+  <main>
+    <svg class="mark" aria-hidden="true" viewBox="0 0 82 68">
+      <defs>
+        <path id="arm" d="M0 -10V-30 M-7.5 -23.5L0 -16L7.5 -23.5"/>
+      </defs>
+      <g transform="translate(41 34)" stroke="#4d95ed" stroke-width="3.7">
+        <path d="M0 -10 8.66 -5V5L0 10 -8.66 5V-5Z"/>
+        <use href="#arm"/><use href="#arm" transform="rotate(60)"/>
+        <use href="#arm" transform="rotate(120)"/><use href="#arm" transform="rotate(180)"/>
+        <use href="#arm" transform="rotate(240)"/><use href="#arm" transform="rotate(300)"/>
+      </g>
+      <path d="M69 4Q69.9 9.2 75 10Q69.9 10.8 69 16Q68 10.8 63 10Q68 9.2 69 4M10 48Q11 52 15 53Q11 54 10 58Q9 54 5 53Q9 52 10 48" fill="#87bffa" stroke="none"/>
+      <g fill="#a5cbfb" stroke="none"><circle cx="9" cy="12" r="2"/><circle cx="72" cy="56" r="1.8"/></g>
+    </svg>
+    <h1>Snowfall</h1>
+    <p class="mouse">Move your cursor through the snow or brush it off the ledges.</p>
+    <p class="touch">Swipe sideways to brush the snow. Hold until the ring appears to drag in any direction.</p>
+    <div class="controls" role="group" aria-label="Snow controls" data-snow-ignore>
+      <div class="slider">
+        <label for="whirl">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 8h10a3 3 0 1 0-3-3M2 12h17a2.5 2.5 0 1 0-2.5-2.5M4 16h10a3 3 0 1 1-3 3"/>
+          </svg>
+          Intensity
+        </label>
+        <input type="range" id="whirl" min="0" max="100" step="1" value="15" autocomplete="off" aria-valuetext="15%"
+          aria-description="Side wind starts at 35% intensity with 50% snow.">
+        <output for="whirl" id="whirl-value" aria-hidden="true">15%</output>
+      </div>
+      <div class="slider">
+        <label for="amount">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <g fill="currentColor" stroke="none"><circle cx="5" cy="5" r="2"/><circle cx="18" cy="6" r="2.1"/><circle cx="11" cy="11" r="2.6"/><circle cx="5" cy="17" r="1.6"/><circle cx="16" cy="19" r="1.8"/></g>
+          </svg>
+          Snow amount
+        </label>
+        <input type="range" id="amount" min="0" max="100" step="0.1" value="22.4"
+          autocomplete="off" aria-description="Adjust the snow amount until the next change in intensity.">
+        <output for="amount" id="amount-value" aria-hidden="true"></output>
+      </div>
+      <div class="slider">
+        <label for="speed">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3.3 18a10 10 0 1 1 17.4 0M5 11l1.6.7M12 5.5V8M19 11l-1.6.7M12 15l4-6"/>
+            <circle cx="12" cy="15" r="1.6" fill="currentColor" stroke="none"/>
+          </svg>
+          Fall speed
+        </label>
+        <input type="range" id="speed" min="10" max="200" step="1" value="60" autocomplete="off"
+          aria-description="100% is the original calm fall speed. Changing intensity keeps your setting.">
+        <output for="speed" id="speed-value" aria-hidden="true">60%</output>
+      </div>
+    </div>
+  </main>
+  <footer>
+    <a id="download" href="./snowfall.js" download="snowfall.js" aria-label="Download snowfall.js" data-snow-ignore draggable="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3V16M7 11 12 16 17 11M4 16v4h16v-4"/></svg>
+      Download snowfall.js
+    </a>
+  </footer>
+  <section class="field" id="snowfield" aria-label="Snow-covered ledges and snowbank">
+    <div class="ledge" data-snow></div>
+    <div class="ledge" data-snow></div>
+    <div class="ledge" data-snow></div>
+    <div class="ledge" data-snow></div>
+    <div class="ledge" data-snow></div>
+  </section>
+
+  <script src="./snowfall.js"></script>
+  <script>
+    const intensity = document.querySelector('#whirl');
+    const level = document.querySelector('#whirl-value');
+    const speed = document.querySelector('#speed');
+    const speedValue = document.querySelector('#speed-value');
+    const ink = () => document.documentElement.hasAttribute('data-dark') ? '#ecf4ff' : '#6f89b3';
+    const snow = createSnowfall({
+      whirl: intensity.valueAsNumber / 100,
+      speed: speed.valueAsNumber,
+      color: ink(),
+      initialCover: 0
+    });
+    const theme = document.querySelector('#theme');
+    theme.checked = document.documentElement.hasAttribute('data-dark');
+    function switchTheme(value) {
+      theme.checked = value;
+      document.documentElement.toggleAttribute('data-dark', value);
+      snow.setColor(ink());
+    }
+    theme.addEventListener('change', () => {
+      switchTheme(theme.checked);
+      try { localStorage.setItem('snowfall.dark', theme.checked ? '1' : '0') } catch {}
+    });
+    colorScheme.addEventListener('change', event => switchTheme(event.matches));
+    const amount = document.querySelector('#amount');
+    const readout = document.querySelector('#amount-value');
+    function showAmount() {
+      amount.value = snow.amount.toFixed(1);
+      const text = amount.valueAsNumber + '%';
+      amount.style.setProperty('--level', (100 * amount.valueAsNumber / Number(amount.max)) + '%');
+      readout.value = text;
+      amount.setAttribute('aria-valuetext', text);
+    }
+    amount.addEventListener('input', () => {
+      snow.setAmount(amount.valueAsNumber);
+      if (snow.paused) snow.resume();
+      showAmount();
+    });
+    function updateSpeed(event) {
+      snow.setSpeed(speed.valueAsNumber);
+      if (event && snow.paused) snow.resume();
+      const position = (speed.valueAsNumber - Number(speed.min)) / (Number(speed.max) - Number(speed.min));
+      speed.style.setProperty('--level', (position * 100) + '%');
+      speedValue.value = speed.value + '%';
+      speed.setAttribute('aria-valuetext', speedValue.value);
+    }
+    speed.addEventListener('input', updateSpeed);
+    updateSpeed();
+    function updateIntensity(event) {
+      const percent = intensity.value + '%';
+      snow.setIntensity(intensity.valueAsNumber / 100);
+      if (event && snow.paused) snow.resume();
+      intensity.style.setProperty('--level', percent);
+      intensity.setAttribute('aria-valuetext', percent);
+      level.value = percent;
+      showAmount();
+    }
+    // Some mobile browsers discard small range drags near the thumb.
+    // Read the contact itself, including the point where it lifts.
+    for (const rail of [intensity, amount, speed]) {
+      let contact = null;
+      rail.addEventListener('pointerdown', e => {
+        if (e.pointerType !== 'touch' || !e.isPrimary) return;
+        contact = { id: e.pointerId, x: e.clientX };
+        rail.setPointerCapture(e.pointerId);
+      });
+      function follow(e) {
+        if (contact?.id !== e.pointerId) return;
+        if (Math.abs(e.clientX - contact.x) >= 1) {
+          const box = rail.getBoundingClientRect();
+          const before = rail.value;
+          const min = Number(rail.min), max = Number(rail.max);
+          rail.value = min + (max - min) * (e.clientX - box.left - 9) / (box.width - 18);
+          if (before !== rail.value) rail.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (e.type === 'pointerup') contact = null;
+      }
+      rail.addEventListener('pointermove', follow);
+      rail.addEventListener('pointerup', follow);
+      rail.addEventListener('pointercancel', () => { contact = null });
+    }
+    intensity.addEventListener('input', updateIntensity);
+    updateIntensity();
+  </script>
+</body>
+</html>
