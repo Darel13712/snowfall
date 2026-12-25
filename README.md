@@ -24,7 +24,7 @@ Put [snowfall.js](./snowfall.js) beside your HTML file. Mark the elements that s
 - `snow.setColor('#ecf4ff')` gives the flakes a light color for dark backgrounds.
 - `snow.pause()`, `snow.resume()` and `snow.destroy()` control the animation.
 
-The effect starts paused when the browser requests reduced motion. The demo resumes on a slider adjustment.
+The demo starts automatically. When you embed the library on your own page, it respects the browser’s reduced-motion preference by default. Pass `paused: false` to start immediately, or call `snow.resume()` after a user action.
 
 ## Run locally
 

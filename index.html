@@ -280,6 +280,7 @@
     const ink = () => document.documentElement.hasAttribute('data-dark') ? '#ecf4ff' : '#6f89b3';
     const snow = createSnowfall({
       whirl: intensity.valueAsNumber / 100,
+      paused: false,
       speed: speed.valueAsNumber,
       color: ink(),
       initialCover: 0
