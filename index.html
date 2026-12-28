@@ -405,6 +405,7 @@
       this.seed = Math.random() * TAU;
       this.tile = document.createElement('canvas');
       this.dirty = true;
+      this.change = this.sincePaint = 0;
     }
 
     measure(rect, css, depth, scale) {
@@ -480,19 +481,37 @@
       const share = 1 - Math.exp(-dt / (0.13 + 0.34 * light));
       const { pending, snow } = this;
       this.settling = false;
+      let largest = 0;
       for (let i = 0; i < snow.length; i++) {
         if (!pending[i]) continue;
         const part = pending[i] < 0.0007 ? pending[i] : pending[i] * share;
         snow[i] += part;
         pending[i] -= part;
+        if (part > largest) largest = part;
         if (pending[i]) this.settling = true;
       }
-      this.dirty = true;
+      this.change += largest;
+      this.sincePaint += dt;
+      if (!this.settling) this.dirty = true;
+    }
+
+    // Physics runs every frame. Batch only tiny settling changes to the
+    // cached image. Brushing, slumping, resizing and the last step paint now.
+    render(near, paused) {
+      if (!this.dirty) {
+        if (!this.change) return;
+        const delay = near ? 0.10 : 0.75;
+        if (!paused && this.sincePaint < delay && (!near || this.change < 0.07)) return;
+      }
+      this.paint();
+      this.change = this.sincePaint = 0;
     }
 
     // Cache the silhouette between landings, gusts and direct contact.
     paint() {
-      const c = this.tile.getContext('2d');
+      // These small, infrequently repainted strips cost less as software
+      // canvases in Chromium. Keep the large air and ground layers accelerated.
+      const c = this.tile.getContext('2d', { willReadFrequently: true });
       const s = this.scale;
       c.setTransform(s, 0, 0, s, 8 * s, this.pad * s);
       c.clearRect(-8, -this.pad, this.tile.width / s, this.tile.height / s);
@@ -710,7 +729,8 @@
     scene.appendChild(canvas);
     const c = canvas.getContext('2d');
     const banks = new Map(), pointers = new Map(), hosts = new Map();
-    const visible = [], flakes = [], powder = [];
+    const visible = [], firstInRow = [], flakes = [], powder = [];
+    const rowHeight = 32;
     // Each number represents one place in the incoming snow. When its
     // number falls outside the new budget, a flake finishes its flight.
     const occupied = new Uint8Array(14500);
@@ -722,7 +742,7 @@
     let left = 0, top = 0, band = 0, moved = true, measuredX = 0, measuredY = 0;
     let frame = 0, last = 0, layoutAt = 0, elapsed = 0, wind = 0;
     let reach = 124;
-    let resized = true, destroyed = false;
+    let resized = true, destroyed = false, hasAir = false;
     density = clamp(density, 0, 5);
     whirl = clamp(Number(whirl) || 0, 0, 1);
     let currentWhirl = whirl;
@@ -819,6 +839,7 @@
       manualAmount = null;
       points = [...values].sort((a, b) => a[0] - b[0]);
       population();
+      if (!paused) schedule();
     }
 
     function population() {
@@ -904,9 +925,13 @@
       scene.style.left = -(base.left + window.scrollX) + 'px';
       scene.style.top = -(base.top + window.scrollY) + 'px';
 
-      const aw = Math.min(w, Math.ceil(vw * 1.5));
-      const ah = Math.min(docHeight, Math.ceil(vh * (docHeight <= 2.1 * vh ? 2.1 : 1.75)));
-      const s = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(5000000 / (aw * ah)));
+      // Keep the existing pixel density and simulation area. Only allocate
+      // the air bitmap for the viewport plus a margin for compositor scroll.
+      const baseW = Math.min(w, Math.ceil(vw * 1.5));
+      const baseH = Math.min(docHeight, Math.ceil(vh * (docHeight <= 2.1 * vh ? 2.1 : 1.75)));
+      const s = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(5000000 / (baseW * baseH)));
+      const aw = Math.min(w, Math.ceil(vw * 1.28));
+      const ah = Math.min(docHeight, Math.ceil(vh * 1.28));
       if (width && w !== width) {
         for (const f of flakes) f.x *= w / width;
       }
@@ -924,12 +949,20 @@
         dpr = s;
         areaW = aw;
         areaH = ah;
-        canvas.width = Math.round(aw * dpr);
-        canvas.height = Math.round(ah * dpr);
         canvas.style.width = aw + 'px';
         canvas.style.height = ah + 'px';
       }
       population();
+    }
+
+    // Drop the large backing store after the final particle exits. Keep
+    // the same element, position and CSS size so it can wake in place.
+    function sizeAir() {
+      const w = hasAir ? Math.round(areaW * dpr) : 1;
+      const h = hasAir ? Math.round(areaH * dpr) : 1;
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      c.setTransform(dpr, 0, 0, dpr, -left * dpr, -top * dpr);
     }
 
     function placeWindow() {
@@ -947,7 +980,7 @@
         canvas.style.left = left + 'px';
         canvas.style.top = top + 'px';
       }
-      c.setTransform(dpr, 0, 0, dpr, -left * dpr, -top * dpr);
+      sizeAir();
 
       // On very long pages recycle only rows far outside the viewport.
       // Keep real document positions for nearby flakes and all loose powder.
@@ -1001,6 +1034,16 @@
         if (!bank.hidden && bank.y >= band - 8 && bank.y <= band + height + maxDepth) visible.push(bank);
       }
       visible.sort((a, b) => a.y - b.y);
+      // Skip ledges completely above the start of a flake's swept path.
+      // Entries point into the same sorted list to preserve impact order.
+      let first = 0;
+      firstInRow.length = Math.ceil(height / rowHeight) + 1;
+      firstInRow[0] = 0; // Includes newly spawned snow just above the band.
+      for (let row = 1; row < firstInRow.length; row++) {
+        const y = band + row * rowHeight;
+        while (first < visible.length && visible[first].y + visible[first].bottom < y) first++;
+        firstInRow[row] = first;
+      }
       if (ground && band + height >= docHeight - ground.pad) visible.push(ground);
     }
 
@@ -1128,6 +1171,7 @@
       bank.snow[i] -= removed;
       if (ground && bank === ground) ground.slumping = true;
       bank.dirty = true;
+      if (!frame && !hasAir && !paused) schedule();
       // Wind lifts fine powder more frequently than a hand sweep.
       const rate = bank === ground
         ? (fine ? 0.25 : Math.min(0.058, 1300 / (width * ground.depth)))
@@ -1157,7 +1201,9 @@
 
     function land(f, prevY, dx) {
       if (f.y < prevY || f.soft) return false;
-      for (const bank of visible) {
+      const row = clamp(Math.floor((prevY - band) / rowHeight), 0, firstInRow.length - 1);
+      for (let j = firstInRow[row]; j < visible.length; j++) {
+        const bank = visible[j];
         if (bank === ground || f.y + f.r < bank.y - maxDepth) break;
         // Flakes at other depths pass in front of this surface. Keep
         // that choice stable as a flake crosses a rounded edge.
@@ -1910,11 +1956,20 @@
     }
 
     function draw() {
-      if (ground?.dirty) ground.paint();
-      c.clearRect(left, top, areaW + 1, areaH + 1);
+      const nearTop = measuredY - 64, nearBottom = measuredY + viewH + 64;
+      if (ground) ground.render(ground.y - ground.pad <= nearBottom, paused);
       for (const bank of banks.values()) {
-        if (bank.snow && !bank.hidden && bank.dirty) bank.paint();
+        if (bank.snow && !bank.hidden) {
+          bank.render(bank.y + bank.bottom >= nearTop && bank.y - bank.pad <= nearBottom, paused);
+        }
       }
+      const populated = flakes.length > 0 || powder.length > 0;
+      if (hasAir !== populated) {
+        hasAir = populated;
+        sizeAir();
+      }
+      if (!hasAir) return;
+      c.clearRect(left, top, areaW + 1, areaH + 1);
       const minY = top - 10, maxY = top + areaH + 10;
       c.fillStyle = color;
       let trails = false;
@@ -1972,6 +2027,16 @@
       schedule();
     }
 
+    // An empty scene can sleep after the last in-flight grain has landed.
+    // Keep pending deposits, wind transitions and gesture feedback alive.
+    function active() {
+      if (target || flakes.length || powder.length || currentWhirl !== whirl ||
+          storm.front || storm.current || storm.testPending || Math.abs(wind) > 0.01 ||
+          ground?.settling || ground?.slumping) return true;
+      for (const bank of banks.values()) if (bank.settling) return true;
+      return false;
+    }
+
     function tick(now) {
       frame = 0;
       if (destroyed || document.hidden) return;
@@ -1982,8 +2047,10 @@
       if (!paused) {
         const dt = last ? Math.min((now - last) / 1000, 0.05) : 0;
         if (dt > 0) step(dt);
-        last = now;
-        schedule();
+        if (active()) {
+          last = now;
+          schedule();
+        } else last = 0;
       }
       draw();
     }
@@ -2029,6 +2096,7 @@
     function setDensity(value) {
       density = clamp(value, 0, 5);
       population();
+      if (!paused) schedule();
     }
 
     // The automatic curve stays intact during manual adjustments. The
@@ -2037,6 +2105,7 @@
       if (!Number.isFinite(value)) return;
       manualAmount = clamp(value, 0, 100);
       population();
+      if (!paused) schedule();
     }
 
     function setSpeed(percent) {
@@ -2046,6 +2115,7 @@
     function setIntensity(value) {
       if (!Number.isFinite(value)) return;
       whirl = clamp(value, 0, 1);
+      if (!paused) schedule();
       if (manualAmount !== null) {
         manualAmount = null;
         population();
@@ -2061,9 +2131,11 @@
       finishTouch();
       for (const bank of banks.values()) release(bank);
       scene.remove();
+      canvas.width = canvas.height = 0;
+      if (ground) ground.tile.width = ground.tile.height = 0;
       pointers.clear();
       banks.clear();
-      visible.length = flakes.length = powder.length = 0;
+      visible.length = firstInRow.length = flakes.length = powder.length = 0;
     }
 
     function on(type, action, passive = true) {
