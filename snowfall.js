@@ -380,6 +380,145 @@
   }
 
 
+  // Batch airborne snow into one stream of points. Piles keep their own
+  // document-aligned 2D canvases. No texture atlas, worker or readback.
+  function particleBatch(gl) {
+    const program = gl.createProgram();
+    function attach(type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+      gl.deleteShader(shader);
+    }
+
+    attach(gl.VERTEX_SHADER, `#version 300 es
+      layout(location=0) in vec4 bounds;
+      layout(location=1) in vec4 style;
+      uniform vec2 size;
+      flat out vec4 box;
+      flat out vec4 brush;
+      void main() {
+        box = bounds;
+        brush = style;
+        // A point whose center is outside the viewport is normally culled,
+        // even if its rim or tail is still visible. Keep the true center in box.
+        vec2 center = clamp(bounds.xy, vec2(.5), size-.5);
+        gl_Position = vec4((center/size*2.-1.) * vec2(1.,-1.), 0., 1.);
+        gl_PointSize = 2. * ceil(max(bounds.z,bounds.w) + 1.);
+      }`);
+    attach(gl.FRAGMENT_SHADER, `#version 300 es
+      precision highp float;
+      flat in vec4 box;
+      flat in vec4 brush;
+      uniform vec2 size;
+      uniform vec4 ink;
+      uniform sampler2D halo;
+      out vec4 pixel;
+
+      // Four coverage samples at the same subpixel locations on every frame.
+      // Small arcs flatten to 4, 8 or 16 sides at the canvas pixel scale.
+      const vec4 dx = vec4(-.125, .375, -.375, .125);
+      const vec4 dy = vec4(-.375, -.125, .125, .375);
+      float circle(vec2 p, float r) {
+        vec4 x = abs(p.x + dx), y = abs(p.y + dy);
+        vec4 hi = max(x,y), lo = min(x,y);
+        vec4 d = hi + lo * (r < .60355 ? 1. : .414213562);
+        if (r > 2.10) {
+          vec4 diagonal = (hi + lo + (hi - lo)*.198912367) * .707106781;
+          d = max(hi + lo*.198912367, diagonal);
+        }
+        return dot(step(d, vec4(r)), vec4(.25));
+      }
+
+      void main() {
+        vec2 p = vec2(gl_FragCoord.x, size.y-gl_FragCoord.y) - box.xy;
+        float value = brush.z;
+        int kind = int(brush.w);
+        if (kind == 0) {
+          pixel = ink * (circle(p, box.z) * value);
+          return;
+        }
+        mat2 axes = mat2(brush.x, -brush.y, brush.y, brush.x);
+        if (kind == 1) {
+          pixel = texture(halo, (axes*p/box.zw)*.5+.5) * value;
+          return;
+        }
+
+        vec4 u = p.x + dx, v = p.y + dy;
+        vec4 x = (u*brush.x + v*brush.y)/box.z;
+        vec4 y = abs(v*brush.x - u*brush.y)/box.w;
+        vec4 mask;
+        if (kind == 2) {
+          mask = step(x*x + y*y, vec4(1.));
+        } else {
+          mask = step(x, vec4(0.)) * step(y, 1.+x);
+        }
+        pixel = ink * (dot(mask, vec4(.25)) * value);
+      }`);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+    gl.useProgram(program);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const size = gl.getUniformLocation(program, 'size');
+    const ink = gl.getUniformLocation(program, 'ink');
+    const limit = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    // Each point has a center, two radii, a rotation, opacity and shape.
+    // Shapes are ordinary snow (0), soft rim (1), ice core (2) and trail (3).
+    const data = new Float32Array(4096 * 8);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.STREAM_DRAW);
+    for (let i = 0; i < 2; i++) {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16);
+    }
+    let used = 0;
+    function flush() {
+      if (!used) return;
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, used);
+      gl.drawArrays(gl.POINTS, 0, used / 8);
+      used = 0;
+    }
+    return {
+      resize(w, h) {
+        if (w > limit[0] || h > limit[1] || gl.drawingBufferWidth !== w || gl.drawingBufferHeight !== h) return false;
+        gl.viewport(0, 0, w, h);
+        gl.uniform2f(size, w, h);
+        return true;
+      },
+      tint(rgb, blur) {
+        gl.uniform4f(ink, (rgb >> 16) / 255, ((rgb >> 8) & 255) / 255, (rgb & 255) / 255, 1);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, blur);
+      },
+      clear() { gl.clear(gl.COLOR_BUFFER_BIT) },
+      add(x, y, a, b, cos, sin, value, kind) {
+        if (used === data.length) flush();
+        data[used++] = x;
+        data[used++] = y;
+        data[used++] = a;
+        data[used++] = b;
+        data[used++] = cos;
+        data[used++] = sin;
+        data[used++] = value;
+        data[used++] = kind;
+      },
+      flush,
+      dispose() {
+        gl.deleteBuffer(buffer);
+        gl.deleteTexture(texture);
+        gl.deleteProgram(program);
+      }
+    };
+  }
+
   window.createSnowfall = function createSnowfall({
     selector = '[data-snow]',
     density = 1,
@@ -402,12 +541,12 @@
     scene.dataset.snowScene = '';
     scene.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none;overflow:clip;display:block;margin:0;padding:0;border:0;box-sizing:border-box;user-select:none;';
     scene.style.zIndex = zIndex;
-    const canvas = document.createElement('canvas');
+    let canvas = document.createElement('canvas');
     canvas.setAttribute('aria-hidden', 'true');
     canvas.dataset.snowAir = '';
     canvas.style.cssText = 'position:absolute;pointer-events:none;display:block;max-width:none;max-height:none;margin:0;border:0;padding:0;';
     scene.appendChild(canvas);
-    const c = canvas.getContext('2d');
+    let c = null, gl = null, batch = null, rgb = null;
     const banks = new Map(), pointers = new Map(), hosts = new Map();
     const visible = [], firstInRow = [], flakes = [], powder = [];
     const rowHeight = 32;
@@ -437,17 +576,26 @@
     const ground = groundDepth > 0 ? new Ground(scene, initialCover, zIndex) : null;
     if (ground) ground.cover *= ground.limit(capacity);
 
-    // One radial sprite serves all the out-of-focus flakes.
+    // One small CPU-backed sprite serves all the out-of-focus flakes.
     const blur = document.createElement('canvas');
     blur.width = blur.height = 48;
     function tint() {
-      const b = blur.getContext('2d');
+      const b = blur.getContext('2d', { willReadFrequently: true });
       const halo = b.createRadialGradient(24, 24, 0, 24, 24, 24);
       halo.addColorStop(0, color);
       halo.addColorStop(1, 'transparent');
       b.clearRect(0, 0, 48, 48);
       b.fillStyle = halo;
       b.fillRect(0, 0, 48, 48);
+      // Let the browser resolve CSS colors. Preserve translucent and
+      // wide-gamut colors by using the original 2D renderer for them.
+      b.fillStyle = color;
+      const css = b.fillStyle;
+      rgb = /^#[0-9a-f]{6}$/i.test(css) ? parseInt(css.slice(1), 16) : null;
+      if (batch) {
+        if (rgb === null) useCanvas2D();
+        else batch.tint(rgb, blur);
+      }
     }
     function setColor(value) {
       if (typeof value !== 'string' || !CSS.supports('color', value)) return;
@@ -635,14 +783,65 @@
       population();
     }
 
+    // WebGL is optional. A blocked or lost context must never stop the
+    // animation or reset the simulation. A canvas cannot change context type.
+    function useCanvas2D() {
+      if (gl) {
+        const previous = canvas;
+        canvas = previous.cloneNode(false);
+        previous.replaceWith(canvas);
+        releaseBatch();
+      }
+      c = canvas.getContext('2d');
+      c.setTransform(dpr, 0, 0, dpr, -left * dpr, -top * dpr);
+    }
+
+    function releaseBatch() {
+      if (!gl) return;
+      if (!gl.isContextLost()) {
+        batch?.dispose();
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+      }
+      gl = batch = null;
+    }
+
+    function startRenderer() {
+      if (rgb !== null && typeof WebGL2RenderingContext !== 'undefined') {
+        try {
+          gl = canvas.getContext('webgl2', {
+            alpha: true, antialias: false, depth: false, stencil: false,
+            powerPreference: 'low-power', failIfMajorPerformanceCaveat: true
+          });
+          // The largest stretched halo spans 56 device pixels with padding.
+          if (gl && gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1] >= 56) {
+            batch = particleBatch(gl);
+            if (batch) {
+              batch.tint(rgb, blur);
+              canvas.addEventListener('webglcontextlost', event => {
+                if (destroyed || event.target !== canvas) return;
+                useCanvas2D();
+                schedule();
+              }, { once: true, signal: events.signal });
+              return;
+            }
+          }
+        } catch { /* Continue with the 2D renderer if acceleration is blocked. */ }
+      }
+      useCanvas2D();
+    }
+
     // Drop the large backing store after the final particle exits. Keep
     // the same element, position and CSS size so it can wake in place.
     function sizeAir() {
       const w = hasAir ? Math.round(areaW * dpr) : 1;
       const h = hasAir ? Math.round(areaH * dpr) : 1;
+      const changed = canvas.width !== w || canvas.height !== h;
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;
-      c.setTransform(dpr, 0, 0, dpr, -left * dpr, -top * dpr);
+      const start = hasAir && !batch && !c;
+      if (start) startRenderer();
+      if (batch && (changed || start) && !batch.resize(w, h)) useCanvas2D();
+      if (c) c.setTransform(dpr, 0, 0, dpr, -left * dpr, -top * dpr);
     }
 
     function placeWindow() {
@@ -1569,8 +1768,10 @@
     // Use velocity to avoid drawing across the page on a wrap or scroll.
     // Each flake keeps its own short trail length as it passes through.
     function drawTrails(minY, maxY) {
-      c.globalAlpha = 0.20;
-      c.beginPath();
+      if (c) {
+        c.globalAlpha = 0.20;
+        c.beginPath();
+      }
       for (const list of [flakes, powder]) {
         for (const f of list) {
           if (f.soft || f.y < minY || f.y > maxY) continue;
@@ -1585,15 +1786,19 @@
           const length = Math.min(5.5 + 0.6 * fast, (speed - 70) * shutter) * exposure;
           if (length < r * 0.6) continue;
           const nx = vx / speed, ny = vy / speed;
+          if (batch) {
+            batch.add((f.x - left) * dpr, (f.y - top) * dpr, (length + r) * dpr, r * dpr, nx, ny, 0.20, 3);
+            continue;
+          }
           c.moveTo(f.x - r * ny, f.y + r * nx);
           c.lineTo(f.x - nx * (length + r), f.y - ny * (length + r));
           c.lineTo(f.x + r * ny, f.y - r * nx);
         }
       }
-      c.fill();
+      if (c) c.fill();
     }
 
-    function pileChip(x, y, a, b, angle, taper) {
+    function pileChip(c, x, y, a, b, angle, taper) {
       const cos = Math.cos(angle), sin = Math.sin(angle);
       const u = a * cos, v = a * sin, m = -b * sin, n = b * cos;
       const tip = 1 - taper, heel = 1 + taper;
@@ -1605,7 +1810,7 @@
       c.closePath();
     }
 
-    function drawPowder(minY, maxY) {
+    function drawPowder(minY, maxY, c) {
       // Paint a dim outer flake first. Its brighter core shrinks away
       // continuously, even when many crumbs leave a pile together.
       for (let layer = 0; layer < 2; layer++) {
@@ -1621,7 +1826,7 @@
           // Stretch along one axis and contract the other to preserve
           // the clump area as the tapered chips tumble.
           const stretch = 1 + fullness * (0.18 + 0.065 * Math.sin(3 * f.phase));
-          pileChip(f.x, f.y, radius * (1.24 - 0.21 * fullness) * stretch,
+          pileChip(c, f.x, f.y, radius * (1.24 - 0.21 * fullness) * stretch,
             radius * flat / stretch, turn, 0.26 + 0.07 * Math.sin(5 * f.phase));
         }
         c.fillStyle = color;
@@ -1633,6 +1838,67 @@
           c.fill();
         }
       }
+    }
+
+    // Powder is one filled path per layer: overlapping chips must not
+    // darken each other. Keep the original curves and paint them only in
+    // the strip they occupy, with the same pixel grid as the air canvas.
+    let spray = null, stripY = 0;
+    function dropSpray() {
+      if (!spray) return;
+      spray.canvas.remove();
+      spray.canvas.width = spray.canvas.height = 0;
+      spray = null;
+    }
+
+    function paintSpray(minY, maxY) {
+      let lo = Infinity, hi = -Infinity;
+      for (const f of powder) {
+        if (f.y < minY || f.y > maxY) continue;
+        lo = Math.min(lo, f.y);
+        hi = Math.max(hi, f.y);
+      }
+      if (hi < lo) return dropSpray();
+      const start = Math.max(0, Math.floor((lo - top - 8) * dpr));
+      const end = Math.min(canvas.height, Math.ceil((hi - top + 8) * dpr));
+      if (end <= start) return dropSpray();
+      if (!spray) {
+        const tile = document.createElement('canvas');
+        tile.setAttribute('aria-hidden', 'true');
+        tile.style.cssText = canvas.style.cssText;
+        canvas.after(tile);
+        spray = tile.getContext('2d');
+        stripY = -Infinity;
+      }
+      const tile = spray.canvas;
+      // Leave space for the next few frames of the same brush stroke.
+      if (start < stripY || end > stripY + tile.height || tile.height > canvas.height ||
+          tile.height > end - start + 512 || tile.width !== canvas.width) {
+        // Find an edge close to both a CSS pixel and a whole bitmap pixel.
+        // This avoids a subpixel jump when the compositor rounds the strip.
+        const edge = (at, direction) => {
+          let y = clamp(at + direction * 96, 0, canvas.height);
+          for (let i = 0; i < 32; i++) {
+            const css = y * areaH / canvas.height;
+            if (Math.abs(css - Math.round(css)) < 0.02) break;
+            y += direction;
+          }
+          return y;
+        };
+        stripY = edge(start, -1);
+        const h = edge(end, 1) - stripY;
+        if (tile.width !== canvas.width) tile.width = canvas.width;
+        if (tile.height !== h) tile.height = h;
+      }
+      const scale = areaH / canvas.height;
+      tile.style.left = canvas.style.left;
+      tile.style.width = canvas.style.width;
+      tile.style.top = top + stripY * scale + 'px';
+      tile.style.height = tile.height * scale + 'px';
+      spray.resetTransform();
+      spray.clearRect(0, 0, tile.width, tile.height);
+      spray.setTransform(dpr, 0, 0, dpr, -left * dpr, -top * dpr - stripY);
+      drawPowder(minY, maxY, spray);
     }
 
     function draw() {
@@ -1648,10 +1914,14 @@
         hasAir = populated;
         sizeAir();
       }
+      if (spray && (!powder.length || !batch)) dropSpray();
       if (!hasAir) return;
-      c.clearRect(left, top, areaW + 1, areaH + 1);
+      if (batch) batch.clear();
+      else {
+        c.clearRect(left, top, areaW + 1, areaH + 1);
+        c.fillStyle = color;
+      }
       const minY = top - 10, maxY = top + areaH + 10;
-      c.fillStyle = color;
       let trails = false;
       for (const f of flakes) {
         if (f.y < minY || f.y > maxY) continue;
@@ -1662,6 +1932,10 @@
         const r = f.r;
         const focus = smoothstep(205, 970, Math.hypot(f.airX, f.airY));
         if (!focus) {
+          if (batch) {
+            batch.add((f.x - left) * dpr, (f.y - top) * dpr, r * dpr, r * dpr, 1, 0, 0.044, 1);
+            continue;
+          }
           c.globalAlpha = 0.044;
           c.drawImage(blur, f.x - r, f.y - r, r * 2, r * 2);
           continue;
@@ -1670,19 +1944,40 @@
         const length = r * (1 + (0.28 + 0.54 * stretch) * focus);
         const half = r * (1 - (0.49 + 0.17 * stretch) * focus);
         const angle = Math.atan2(f.airY, f.airX);
+        const rim = 0.044 + 0.127 * focus;
+        const core = (0.12 + 0.055 * stretch) * focus * focus;
+        const a = length * (0.44 + 0.16 * stretch), b = half * 0.54;
+        if (batch) {
+          const x = (f.x - left) * dpr, y = (f.y - top) * dpr;
+          const nx = Math.cos(angle), ny = Math.sin(angle);
+          const offset = length * 0.17 * dpr;
+          batch.add(x - offset * nx, y - offset * ny, length * dpr, half * dpr, nx, ny, rim, 1);
+          batch.add(x, y, a * dpr, b * dpr, nx, ny, core, 2);
+          continue;
+        }
         c.save();
         c.translate(f.x, f.y);
         c.rotate(angle);
-        c.globalAlpha = 0.044 + 0.127 * focus;
+        c.globalAlpha = rim;
         c.drawImage(blur, -length * 1.17, -half, length * 2, half * 2);
-        c.globalAlpha = (0.12 + 0.055 * stretch) * focus * focus;
+        c.globalAlpha = core;
         c.beginPath();
-        c.ellipse(0, 0, length * (0.44 + 0.16 * stretch), half * 0.54, 0, 0, TAU);
+        c.ellipse(0, 0, a, b, 0, 0, TAU);
         c.fill();
         c.restore();
       }
       if (trails) drawTrails(minY, maxY);
       // Larger flakes cover more pixels, so use a lighter layer for them.
+      if (batch) {
+        for (const f of flakes) {
+          if (f.soft || f.y < minY || f.y > maxY) continue;
+          const r = drawnRadius(f) * dpr;
+          batch.add((f.x - left) * dpr, (f.y - top) * dpr, r, r, 1, 0, f.r > 0.97 ? 0.355 : 0.51, 0);
+        }
+        batch.flush();
+        if (powder.length) paintSpray(minY, maxY);
+        return;
+      }
       for (let layer = 0; layer < 2; layer++) {
         c.globalAlpha = layer ? 0.355 : 0.51;
         c.beginPath();
@@ -1694,7 +1989,7 @@
         }
         c.fill();
       }
-      if (powder.length) drawPowder(minY, maxY);
+      if (powder.length) drawPowder(minY, maxY, c);
       c.globalAlpha = 1;
     }
 
@@ -1811,6 +2106,8 @@
       finishTouch();
       for (const bank of banks.values()) release(bank);
       scene.remove();
+      dropSpray();
+      releaseBatch();
       canvas.width = canvas.height = 0;
       if (ground) ground.tile.width = ground.tile.height = 0;
       pointers.clear();
